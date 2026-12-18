@@ -1,0 +1,57 @@
+name: 大図書館の更新と公開
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: shimon-library-pages
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: RSSを取得・差分追加（定期／手動）
+        if: github.event_name != 'push'
+        run: python update.py --rss
+      - name: HTMLを生成・検証
+        run: |
+          python update.py
+          python -m unittest discover -s tests -v
+      - name: 変更を保存
+        run: |
+          git add works.json index.html
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update library catalogue"
+            git push
+          fi
+      - uses: actions/configure-pages@v5
+      - name: 公開対象だけをコピー
+        run: |
+          mkdir -p public
+          cp index.html public/
+          touch public/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+  deploy:
+    needs: update
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: GitHub Pagesへ公開
+        id: deployment
+        uses: actions/deploy-pages@v4
