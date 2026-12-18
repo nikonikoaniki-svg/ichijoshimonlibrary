@@ -9,7 +9,7 @@ CONTENT='{http://purl.org/rss/1.0/modules/content/}encoded'
 JST=dt.timezone(dt.timedelta(hours=9))
 ADULT=('深淵の悦び','禁断の愛と服従','支配のルージュ','無垢の終焉','若き帝王とメイドの微熱','淫紋','禁忌のクリスマス','秘密のアカウント','主への目覚め','春の嵐、絹の檻','妄想調教','妄想手帖','黒頁館','仮面の下で','返せない鍵','名前で呼ばれた夜')
 REVIEW=('雨宿りの館','夫の知らない美容室','メンバーシップ','成人向け','官能','R18','R-18','18禁')
-FIELDS=('id','t','u','d','c','s','k','m','n','p','a')
+FIELDS=('id','t','u','d','c','s','k','m','n','p','a','published_at')
 def load(path,default):
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
 def normalize(t): return unicodedata.normalize('NFKC',t)
@@ -72,6 +72,7 @@ def import_exports(paths,old):
             id=match[1]
             if id in result:raise ValueError('重複ID: '+id)
             result[id]=record(id,item.findtext('title',''),item.findtext(WP+'post_date','')[:10],item.findtext(CONTENT,'') or '',old.get(id),series)
+            result[id]['published_at']=item.findtext(WP+'post_date','').replace(' ','T')
     if not result:raise ValueError('公開記事がありません')
     print(f'XML: {seen}件中、公開 {len(result)}件、除外 {drafts}件')
     return result
@@ -85,11 +86,15 @@ def merge_rss(raw,old):
         match=URL.fullmatch(i.findtext('link','').strip())
         if not match:continue
         valid+=1;id=match[1]
-        if id in result:continue
+        if id in result:
+            if not result[id].get('published_at'):
+                result[id]['published_at']=email.utils.parsedate_to_datetime(i.findtext('pubDate','')).astimezone(JST).strftime('%Y-%m-%dT%H:%M:%S')
+            continue
         t=i.findtext('title','').strip()
         date=email.utils.parsedate_to_datetime(i.findtext('pubDate',''))
         if not t or date.tzinfo is None:raise ValueError('RSSのタイトルまたは日時が不正')
         result[id]=record(id,t,date.astimezone(JST).date().isoformat(),i.findtext('description','') or '',None,series,True)
+        result[id]['published_at']=date.astimezone(JST).strftime('%Y-%m-%dT%H:%M:%S')
         added+=1
     if not valid:raise ValueError('対象アカウントの記事がRSSにありません')
     print(f'RSS: 対象 {valid}件、新規 {added}件、総数 {len(result)}件')
@@ -105,8 +110,13 @@ def build(data):
         if id in data:
             if not set(patch)<= {'a','c','s','k','m','n','p'}:raise ValueError('編集不可のキー')
             data[id].update(patch)
-    for w in data.values():validate(w)
-    ordered=sorted(data.values(),key=lambda w:(w['d'],w['id']),reverse=True)
+    times=load(ROOT/'published_times.json',{})
+    for w in data.values():
+        w['published_at']=w.get('published_at') or times.get(w['id'],'').replace(' ','T') or None
+        if w['published_at']:
+            dt.datetime.fromisoformat(w['published_at'])
+        validate(w)
+    ordered=sorted(data.values(),key=lambda w:(w['d'],w.get('published_at') or '',w['id']),reverse=True)
     serial=json.dumps(ordered,ensure_ascii=False,separators=(',',':'))
     safe=serial.replace('<','\\u003c')
     template=(ROOT/'template.html').read_text(encoding='utf-8')
