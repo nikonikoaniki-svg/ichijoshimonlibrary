@@ -1,6 +1,7 @@
 """Build the standalone catalogue from public metadata. Python 3.11+, no packages."""
-import argparse, datetime as dt, email.utils, html, json, re, unicodedata, urllib.request, xml.etree.ElementTree as ET, zipfile
+import argparse, datetime as dt, os, time, urllib.error, urllib.parse, email.utils, html, json, re, unicodedata, urllib.request, xml.etree.ElementTree as ET, zipfile
 from pathlib import Path
+from html.parser import HTMLParser
 ROOT=Path(__file__).resolve().parent
 RSS='https://note.com/masteraniki/rss'
 URL=re.compile(r'https://note\.com/masteraniki/n/(n[0-9a-f]+)(?:[/?#].*)?$',re.I)
@@ -104,7 +105,106 @@ def validate(w):
     dt.date.fromisoformat(w['d'])
 def write_atomic(path,content):
     tmp=path.with_suffix(path.suffix+'.tmp');tmp.write_text(content,encoding='utf-8');tmp.replace(path)
-def build(data):
+
+# Covers are cached in generated index.html, not in works.json. This keeps the
+# existing author-management app and catalogue schema compatible.
+COVER_TAG='<script id="cover-data" type="application/json">'
+COVER_MEDIA='{http://search.yahoo.com/mrss/}thumbnail'
+COVER_LIMIT=32
+COVER_UA='ShimonLibrary/3.0 (public catalogue cover metadata)'
+def cover_url(value):
+    if not isinstance(value,str) or not value or len(value)>2048:return ''
+    if any(ord(c)<32 or c in '<>"\'' for c in value):return ''
+    try:
+        p=urllib.parse.urlsplit(value)
+        if p.scheme!='https' or p.netloc!='assets.st-note.com':return ''
+        if not p.path.startswith(('/img/','/production/uploads/images/')):return ''
+    except ValueError:return ''
+    return value
+def previous_covers(path):
+    if not path.exists():return {}
+    try:
+        content=path.read_text(encoding='utf-8')
+        raw=content.split(COVER_TAG,1)[1].split('</script>',1)[0]
+        d=json.loads(raw)
+        if not isinstance(d,dict):return {}
+        result={}
+        for id,value in d.items():
+            if not re.fullmatch(r'n[0-9a-f]+',id) or not isinstance(value,dict):continue
+            stamp=value.get('checked')
+            if not isinstance(stamp,str):continue
+            try:dt.date.fromisoformat(stamp)
+            except ValueError:continue
+            result[id]={'url':cover_url(value.get('url')),'checked':stamp,'retry':bool(value.get('retry',False))}
+        return result
+    except (ValueError,IndexError,OSError):return {}
+def rss_cover_map(raw):
+    result={}
+    for item in ET.fromstring(raw).findall('./channel/item'):
+        match=URL.fullmatch(item.findtext('link','').strip())
+        if not match:continue
+        thumb=item.find(COVER_MEDIA)
+        if thumb is None:continue
+        url=cover_url((thumb.get('url') or thumb.text or '').strip())
+        if url:result[match[1]]=url
+    return result
+class CoverMeta(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True);self.url=''
+    def handle_starttag(self,tag,attrs):
+        if tag.lower()!='meta':return
+        a=dict(attrs)
+        if (a.get('property') or a.get('name') or '').lower()=='og:image':
+            self.url=self.url or cover_url(a.get('content'))
+def page_cover(url):
+    if not URL.fullmatch(url):raise ValueError('invalid note link')
+    req=urllib.request.Request(url,headers={'User-Agent':COVER_UA,'Accept':'text/html'})
+    with urllib.request.urlopen(req,timeout=8) as r:
+        if not URL.fullmatch(r.geturl()) or URL.fullmatch(r.geturl())[1]!=URL.fullmatch(url)[1]:
+            raise ValueError('redirect outside article')
+        parser=CoverMeta()
+        # Read only metadata from the beginning of the page; never save body.
+        raw=b''
+        while len(raw)<1024*1024:
+            chunk=r.read(16384)
+            if not chunk:break
+            raw+=chunk
+            if b'</head>' in raw.lower():break
+        head=raw.decode('utf-8',errors='replace').split('</head>',1)[0]
+        parser.feed(head)
+        return parser.url
+def refresh_covers(data,cache,raw=None,fetch_pages=False):
+    today=dt.datetime.now(JST).date()
+    eligible={i:w for i,w in data.items() if w.get('a')=='general'}
+    cache={i:v for i,v in cache.items() if i in eligible}
+    stamp=today.isoformat()
+    if raw is not None:
+        try:
+            for id,url in rss_cover_map(raw).items():
+                if id in eligible:cache[id]={'url':url,'checked':stamp,'retry':False}
+        except (ET.ParseError,ValueError):print('Cover RSS parse failed; keeping cached images')
+    if fetch_pages:
+        def stale(i):
+            if i not in cache:return True
+            v=cache[i]
+            return (today-dt.date.fromisoformat(v['checked'])).days >= (1 if v.get('retry') else 30)
+        ordered=sorted(eligible,key=lambda i:(eligible[i]['d'],eligible[i].get('published_at') or '',i),reverse=True)
+        pending=[i for i in ordered if stale(i)]
+        for i in pending[:COVER_LIMIT]:
+            try:
+                url=page_cover(eligible[i]['u'])
+                cache[i]={'url':url,'checked':stamp,'retry':False}
+            except urllib.error.HTTPError as e:
+                if e.code in (403,429):
+                    print('Cover lookup paused: HTTP',e.code);break
+                cache[i]={'url':cache.get(i,{}).get('url',''),'checked':stamp,'retry':True}
+            except (OSError,ValueError,TimeoutError):
+                cache[i]={'url':cache.get(i,{}).get('url',''),'checked':stamp,'retry':True}
+            time.sleep(.35)
+        print(f'Cover catalogue: {sum(bool(v["url"]) for v in cache.values())} images; {len(eligible)} general articles')
+    return cache
+
+def build(data,cover_raw=None,fetch_cover_pages=False):
     overrides=load(ROOT/'overrides.json',{})
     for id,patch in overrides.items():
         if id in data:
@@ -122,11 +222,16 @@ def build(data):
     template=(ROOT/'template.html').read_text(encoding='utf-8')
     if template.count('__WORK_DATA__')!=1:raise ValueError('テンプレート不正')
     rendered=template.replace('__WORK_DATA__',safe)
+    if '__COVER_DATA__' in template:
+        cache=refresh_covers(data,previous_covers(ROOT/'index.html'),cover_raw,fetch_cover_pages)
+        cover_serial=json.dumps(cache,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c')
+        rendered=rendered.replace('__COVER_DATA__',cover_serial)
     write_atomic(ROOT/'works.json',serial+'\n')
     write_atomic(ROOT/'index.html',rendered)
 def main():
     p=argparse.ArgumentParser();group=p.add_mutually_exclusive_group();group.add_argument('--exports',nargs='+',type=Path);group.add_argument('--rss',action='store_true');group.add_argument('--rss-file',type=Path);args=p.parse_args()
     old={w['id']:w for w in load(ROOT/'works.json',[])}
+    cover_raw=None
     if args.exports: data=import_exports(args.exports,old)
     elif args.rss or args.rss_file:
         if args.rss_file:raw=args.rss_file.read_bytes()
@@ -135,7 +240,17 @@ def main():
                 raw=r.read(5_000_001)
             if len(raw)>5_000_000:raise ValueError('RSSが大きすぎます')
         data=merge_rss(raw,old)
+        cover_raw=raw
     else:data=old
     if not data:raise ValueError('データが空です')
-    build(data)
+    # Only the ordinary GitHub Actions build fetches older public page covers;
+    # local builds and tests stay offline. RSS data is used on its own pass.
+    fetch_pages=os.environ.get('GITHUB_ACTIONS')=='true' and not (args.rss or args.rss_file or args.exports)
+    if fetch_pages and os.environ.get('GITHUB_EVENT_NAME')=='push':
+        try:
+            with urllib.request.urlopen(urllib.request.Request(RSS,headers={'User-Agent':COVER_UA}),timeout=8) as r:
+                cover_raw=r.read(5_000_001)
+                if len(cover_raw)>5_000_000:cover_raw=None
+        except OSError:print('Cover RSS unavailable; using page metadata')
+    build(data,cover_raw,fetch_pages)
 if __name__=='__main__': main()
