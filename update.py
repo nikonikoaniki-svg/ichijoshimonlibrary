@@ -21,7 +21,7 @@ def severity(t,s,body=''):
     return 'general'
 def classify(t,existing):
     x=normalize(t)
-    pairs=[('眠れぬ千の物語','ショートショート'),('眠れぬ夜の物語','ショートショート'),('眠れぬ夜のショートショート','ショートショート'),('54字の物語','54字の物語'),('LAST ZERO','LAST ZERO'),('ラストゼロ','LAST ZERO'),('しあわせ僧','ことば遊び'),('写真で一句','俳句'),('思いのままに、わくわく川柳','川柳'),('川柳','川柳'),('一条詩紋の童話館','童話'),('一条詩紋のアプリ横丁','ゲーム・アプリ')]
+    pairs=[('眠れぬ千の物語','ショートショート'),('眠れぬ夜の物語','ショートショート'),('眠れぬ夜のショートショート','ショートショート'),('54字の物語','54字の物語'),('LAST ZERO','LAST ZERO'),('LASTZERO','LAST ZERO'),('ラストゼロ','LAST ZERO'),('しあわせ僧','ことば遊び'),('写真で一句','俳句'),('思いのままに、わくわく川柳','川柳'),('川柳','川柳'),('一条詩紋の童話館','童話'),('一条詩紋のアプリ横丁','ゲーム・アプリ')]
     for s,c in pairs:
         if normalize(s).lower() in x.lower():
             if c=='ショートショート':s='眠れぬ千の物語'
@@ -39,12 +39,22 @@ def classify(t,existing):
 def record(id,t,d,body,old,series,rss=False):
     if old:
         w=dict(old);w.update(t=t,d=d)
+        # A title renumbered on note must also be renumbered in series sorting.
+        if t != old['t']:
+            num=re.search(r'(?:#|第)\s*(\d+)',normalize(t))
+            w['n']=int(num[1]) if num else None
+        # Repair the previously unrecognised compact LASTZERO spelling.
+        if w['c']=='その他・未分類' and w['s']=='その他' and re.search(r'LAST\s*ZERO',normalize(t),re.I):
+            w['c'],w['s']='LAST ZERO','LAST ZERO'
         if w['c']=='公開前要確認':
             w['c']='成人向け' if severity(t,w['s'])=='adult' else 'その他・未分類'
         a=severity(t,w['s'],body)
         if w.get('a') in ('adult','review') and a=='general':a=w['a']
         if old['c']=='公開前要確認' and a=='general':a='review'
         w['a']=a
+        if not rss and a!='adult':
+            plain=html.unescape(re.sub(r'<[^>]*>','',body))
+            if plain:w['m']=max(1,round(len(plain)/500))
         return w
     c,s=classify(t,series)
     a=severity(t,s,body)
