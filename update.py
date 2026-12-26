@@ -214,7 +214,7 @@ def refresh_covers(data,cache,raw=None,fetch_pages=False):
         print(f'Cover catalogue: {sum(bool(v["url"]) for v in cache.values())} images; {len(eligible)} general articles')
     return cache
 
-def build(data,cover_raw=None,fetch_cover_pages=False):
+def build(data,cover_raw=None,fetch_cover_pages=False,cover_cache=None):
     overrides=load(ROOT/'overrides.json',{})
     for id,patch in overrides.items():
         if id in data:
@@ -233,7 +233,7 @@ def build(data,cover_raw=None,fetch_cover_pages=False):
     if template.count('__WORK_DATA__')!=1:raise ValueError('テンプレート不正')
     rendered=template.replace('__WORK_DATA__',safe)
     if '__COVER_DATA__' in template:
-        cache=refresh_covers(data,previous_covers(ROOT/'index.html'),cover_raw,fetch_cover_pages)
+        cache=refresh_covers(data,previous_covers(ROOT/'index.html') if cover_cache is None else cover_cache,cover_raw,fetch_cover_pages)
         cover_serial=json.dumps(cache,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c')
         rendered=rendered.replace('__COVER_DATA__',cover_serial)
     write_atomic(ROOT/'works.json',serial+'\n')
