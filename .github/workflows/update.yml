@@ -40,7 +40,7 @@ jobs:
       - name: 公開対象だけをコピー
         run: |
           mkdir -p public
-          cp index.html public/
+          cp index.html ogp.png public/
           touch public/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
